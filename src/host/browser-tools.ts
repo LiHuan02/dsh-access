@@ -5,6 +5,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { registerTool } from './compat.js'
 import { runCdpOp } from './browser-cdp.js'
 import { runFlow } from './browser-flow.js'
+import { isBlankTab, tabsToClose } from './tab-policy.js'
 import { resolveCarrier } from './sidebar-cdp.js'
 
 type Request = (op: string, args: any, waitMs?: number) => Promise<any>
@@ -82,30 +83,76 @@ export function registerBrowserTools(
   }
 
   /**
-   * Close blank pages the renderer carrier left behind.
+   * What this conversation has opened, and when each tab was first seen.
    *
-   * The sidebar keeps a tab per `openTabIn` call, including ones that were
-   * replaced before they loaded. Only empty/untitled tabs are touched, and only
-   * a handful per call, so a page that is still loading is never the victim.
+   * The tab policy needs both: "ours" decides what may be closed at all, and
+   * "first seen" is what makes a blank tab wait a while before it counts as
+   * garbage. Both are per conversation, so two conversations never clean up
+   * each other's pages.
    */
-  const collectIdleTabs = async (exec: any): Promise<number> => {
+  const observedTabs = new Map<string, Map<string, number>>()
+  const ownedTabs = new Map<string, Set<string>>()
+
+  /** Calls for one conversation run in order: two opens must not race for a page. */
+  const queues = new Map<string, Promise<unknown>>()
+  const serial = async <T>(owner: string, run: () => Promise<T>): Promise<T> => {
+    const previous = queues.get(owner) ?? Promise.resolve()
+    const next = previous.then(run, run)
+    queues.set(owner, next.then(() => undefined, () => undefined))
+    return next
+  }
+
+  /**
+   * Keep the conversation's tab count sane.
+   *
+   * Only blank-and-old or over-budget agent tabs are closed; a tab the human
+   * opened with a page loaded in it is never a candidate. Blank tabs nobody
+   * claims are adopted first, so the leftovers from before this policy existed
+   * age out too — they are blank, which is the definition of unused.
+   */
+  const enforceTabPolicy = async (exec: any, keepTabId: string, budget = 3): Promise<number> => {
+    const owner = String(exec.agent?.id ?? '')
+    const seen = observedTabs.get(owner) ?? new Map<string, number>()
+    const mine = ownedTabs.get(owner) ?? new Set<string>()
+    observedTabs.set(owner, seen)
+    ownedTabs.set(owner, mine)
+    let listed: any
     try {
-      const { carrier } = await resolveCarrier()
-      if (carrier === 'cdp') return 0
-      const listed = await dispatch('browser.tabs', { action: 'list' }, exec, 8000)
-      const tabs = Array.isArray(listed?.tabs) ? listed.tabs : []
-      const idle = tabs.filter((tab: any) => !tab?.url || tab.url === 'about:blank' || /^untitled/i.test(String(tab?.title ?? '')))
-      let closed = 0
-      for (const tab of idle.slice(0, 8)) {
-        const answer = await dispatch('browser.tabs', { action: 'close', tabId: tab.tabId }, exec, 8000)
-        if (answer?.ok === true) closed += 1
-      }
-      return closed
+      listed = await dispatch('browser.tabs', { action: 'list' }, exec, 8000)
     } catch {
       return 0
     }
+    const rows = (Array.isArray(listed?.tabs) ? listed.tabs : []).map((tab: any) => {
+      const id = String(tab.tabId ?? '')
+      if (id === '') return undefined
+      if (!seen.has(id)) seen.set(id, Date.now())
+      const row = {
+        id,
+        url: String(tab?.url ?? ''),
+        title: String(tab?.title ?? ''),
+        ours: mine.has(id),
+        firstSeen: seen.get(id),
+      }
+      // A blank tab nobody claims is adopted, so it can age out like the rest.
+      if (!row.ours && isBlankTab(row)) mine.add(id)
+      return { ...row, ours: mine.has(id) }
+    }).filter(Boolean) as { id: string; url: string; title: string; ours: boolean; firstSeen?: number }[]
+
+    const close = tabsToClose(rows, { keepId: keepTabId, budget })
+    let closed = 0
+    for (const id of close) {
+      const answer = await dispatch('browser.tabs', { action: 'close', tabId: id }, exec, 8000)
+      if (answer?.ok === true) {
+        mine.delete(id)
+        seen.delete(id)
+        closed += 1
+      }
+    }
+    return closed
   }
-  const register = (definition: any, label: string): void => {    // One toolset, whatever carrier answers underneath: the desktop bridge
+
+  const register = (definition: any, label: string): void => {
+    // One toolset, whatever carrier answers underneath: the desktop bridge
     // drives the official sidebar panel, and the renderer webview takes over
     // when no bridge is installed. Registering unconditionally is deliberate —
     // gating these behind "no other browser plugin" left the model holding a
@@ -115,11 +162,11 @@ export function registerBrowserTools(
 
   register({
     name: 'access_browser_open',
-    description: 'Open or navigate the sidebar browser of the DSH desktop app. Use action "open" with a URL, or "back"/"forward"/"reload"/"stop" to drive the current page. The Browser tab is opened or focused automatically. Only http(s) is accepted; if the Harness page runs in a plain web browser, automation is unavailable and the tool reports that.',
+    description: `Open or navigate the sidebar browser of the DSH desktop app. Reuses this conversation's page: only newTab=true opens another one, the conversation keeps at most three agent tabs, and blank leftovers are collected instead of piling up. Use action "open" with a URL, or "back"/"forward"/"reload"/"stop" to drive the current page. Only http(s) is accepted.`,
     parameters: {
       action: { type: 'string', description: 'open (default), back, forward, reload, or stop.' },
       url: { type: 'string', description: 'Absolute http:// or https:// URL for action "open".' },
-      newTab: { type: 'boolean', description: 'Open a new sidebar browser tab when possible.' },
+      newTab: { type: 'boolean', description: `Open another tab instead of reusing this conversation's page (rarely needed; at most three agent tabs are kept).` },
     },
     output: {
       schema: {
@@ -149,13 +196,31 @@ export function registerBrowserTools(
       }
       const url = typeof args?.url === 'string' ? args.url.trim() : ''
       if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'Only absolute http(s) URLs are supported.' }
-      try {
-        const opened = await dispatch('browser.open', { url, newTab: args?.newTab === true, sessionId: String(exec.agent?.id ?? '') }, exec)
-        if (opened?.ok === true) void collectIdleTabs(exec)
-        return opened
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
+      const owner = String(exec.agent?.id ?? '')
+      // Two opens in one conversation must not race for the same page.
+      return await serial(owner, async () => {
+        try {
+          const opened = await dispatch('browser.open', { url, newTab: args?.newTab === true, sessionId: owner }, exec, 60_000)
+          if (opened?.ok !== true) return opened
+          const tabId = String(opened?.tabId ?? '')
+          if (tabId !== '') {
+            const seen = observedTabs.get(owner) ?? new Map<string, number>()
+            const mine = ownedTabs.get(owner) ?? new Set<string>()
+            observedTabs.set(owner, seen)
+            ownedTabs.set(owner, mine)
+            if (!seen.has(tabId)) seen.set(tabId, Date.now())
+            mine.add(tabId)
+          }
+          try {
+            await enforceTabPolicy(exec, tabId)
+          } catch {
+            // housekeeping must never fail the navigation
+          }
+          return { ok: true, url: String(opened.url ?? url), title: String(opened.title ?? '') }
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+      })
     },
   }, 'access_browser_open')
 
@@ -621,20 +686,23 @@ export function registerBrowserTools(
     execute: async (args: any, exec: any) => {
       exec.signal.throwIfAborted()
       const steps = Array.isArray(args?.steps) ? args.steps : []
-      try {
-        const result = await runCdpOp('browser.do', { steps }, exec)
-        if (result !== undefined) return result
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
-      // No bridge: the same steps run on the renderer carrier, one at a time.
-      // A batch is only a sequence, so refusing it here would be a capability
-      // gap dressed up as a limitation.
-      try {
-        return await runFlow({ call: (op, value, timeoutMs) => dispatch(op, value, exec, timeoutMs) }, steps)
-      } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
-      }
+      const owner = String(exec.agent?.id ?? '')
+      return await serial(owner, async () => {
+        try {
+          const result = await runCdpOp('browser.do', { steps }, exec)
+          if (result !== undefined) return result
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+        // No bridge: the same steps run on the renderer carrier, one at a time.
+        // A batch is only a sequence, so refusing it here would be a capability
+        // gap dressed up as a limitation.
+        try {
+          return await runFlow({ call: (op, value, timeoutMs) => dispatch(op, value, exec, timeoutMs) }, steps)
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+      })
     },
   }, 'access_browser_do')
 

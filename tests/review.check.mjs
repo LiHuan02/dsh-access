@@ -1,10 +1,11 @@
 /**
  * The behaviour the 2026-11-28 review asked for, checked without a browser.
  *
- * Three things are pinned here: the bridge state machine (so "not connected"
- * becomes a named state with a next step), URL reuse (so opening the same page
- * twice does not place a second tab), and the renderer flow runner (so batching
- * is a sequence, not a bridge-only feature).
+ * Four things are pinned here: the bridge state machine (so "not connected"
+ * becomes a named state with a next step), page reuse (so opening the same page
+ * twice does not place a second tab), the tab budget (so "twenty tabs" cannot
+ * happen again), and the renderer flow runner (so batching is a sequence, not a
+ * bridge-only feature).
  *
  *   node tests/review.check.mjs
  */
@@ -26,6 +27,7 @@ await build({
       "export { sameTarget } from './src/host/browser-cdp.ts'",
       "export { samePage } from './src/client/browser.ts'",
       "export { runFlow } from './src/host/browser-flow.ts'",
+      "export { tabsToClose } from './src/host/tab-policy.ts'",
     ].join('\n'),
     resolveDir: process.cwd(),
     loader: 'ts',
@@ -39,7 +41,7 @@ await build({
   logLevel: 'silent',
 })
 
-const { probeBridge, sameTarget, samePage, runFlow } = await import(`../${project}/review.mjs`)
+const { probeBridge, sameTarget, samePage, runFlow, tabsToClose } = await import(`../${project}/review.mjs`)
 
 let failed = 0
 function check(ok, label, detail = '') {
@@ -49,14 +51,12 @@ function check(ok, label, detail = '') {
 
 // ---- bridge state machine -------------------------------------------------
 
-// 1. No endpoint file at all.
 {
   const probe = await probeBridge(join(work, 'absent.json'))
   check(probe.state === 'missing', 'no endpoint file reports missing', probe.state)
   check(/Install the shared browser/.test(probe.next), 'missing says how to install it', probe.next)
 }
 
-// 2. A file that is not JSON.
 {
   const path = join(work, 'broken.json')
   await writeFile(path, 'not json at all')
@@ -65,7 +65,6 @@ function check(ok, label, detail = '') {
   check(/Delete the endpoint file/.test(probe.next), 'unreadable says to delete and reinstall', probe.next)
 }
 
-// 3. The stale case the review hit: a file from a shell that has exited.
 {
   const port = 45871
   const path = join(work, 'stale.json')
@@ -76,7 +75,6 @@ function check(ok, label, detail = '') {
   check(probe.port === port, 'the probe reports the port it looked at', String(probe.port))
 }
 
-// 4. A live listener that answers the handshake.
 {
   const server = createServer((socket) => {
     socket.on('data', () => socket.write(`${JSON.stringify({ ok: true, protocol: 3 })}\n`))
@@ -91,7 +89,6 @@ function check(ok, label, detail = '') {
   await new Promise((resolve) => server.close(resolve))
 }
 
-// 5. A listener that rejects the token: a restart, not a dead bridge.
 {
   const server = createServer((socket) => {
     socket.on('data', () => socket.write(`${JSON.stringify({ ok: false, error: 'bad token' })}\n`))
@@ -106,9 +103,9 @@ function check(ok, label, detail = '') {
   await new Promise((resolve) => server.close(resolve))
 }
 
-// ---- tab reuse ------------------------------------------------------------
+// ---- page reuse -----------------------------------------------------------
 
-const cases = [
+const reuse = [
   ['https://example.com/a', 'https://example.com/a', true, 'the same URL is the same target'],
   ['https://example.com/a/', 'https://example.com/a', true, 'a trailing slash is not a new page'],
   ['https://example.com/a?x=1', 'https://example.com/a?x=1', true, 'the same query is the same page'],
@@ -116,13 +113,54 @@ const cases = [
   ['https://example.com/a', 'https://example.com/b', false, 'a different path is a different page'],
   ['https://one.example/x', 'https://two.example/x', false, 'a different host is a different page'],
 ]
-for (const [current, wanted, expected, label] of cases) {
+for (const [current, wanted, expected, label] of reuse) {
   check(sameTarget(current, wanted) === expected, label)
+  check(samePage(current, wanted) === expected, `${label} (renderer)`)
 }
 check(sameTarget('', 'https://example.com') === false, 'an empty current URL never matches')
-check(samePage('https://example.com/a/', 'https://example.com/a') === true, 'the renderer reuses a page across a trailing slash')
-check(samePage('https://example.com/a', 'https://example.com/b') === false, 'the renderer navigates to a different path')
 check(samePage('', 'https://example.com') === false, 'the renderer treats an unknown current URL as a new page')
+
+// ---- tab policy -----------------------------------------------------------
+
+const clockNow = 1_000_000
+const BLANK = { url: 'about:blank', title: 'about:blank' }
+
+{
+  const rows = [
+    { id: 'keep', url: 'https://example.com/', title: 'Example', ours: true, firstSeen: clockNow - 200_000 },
+    { id: 'blank-old', ...BLANK, ours: true, firstSeen: clockNow - 200_000 },
+    { id: 'blank-new', ...BLANK, ours: true, firstSeen: clockNow - 1_000 },
+  ]
+  const close = tabsToClose(rows, { keepId: 'keep', now: clockNow })
+  check(close.includes('blank-old'), 'an old blank page is collected')
+  check(!close.includes('blank-new'), 'a page still loading is not collected')
+  check(!close.includes('keep'), 'the page being driven is never collected')
+}
+
+{
+  const rows = [{ id: 'doc', url: 'https://example.com/docs', title: 'Docs', ours: true, firstSeen: clockNow - 600_000 }]
+  check(tabsToClose(rows, { keepId: 'other', now: clockNow }).length === 0, 'a loaded page is never collected as idle')
+}
+
+{
+  const rows = [
+    { id: 'a', url: 'https://x/1', title: '1', ours: true, firstSeen: 1 },
+    { id: 'b', url: 'https://x/2', title: '2', ours: true, firstSeen: 2 },
+    { id: 'c', url: 'https://x/3', title: '3', ours: true, firstSeen: 3 },
+    { id: 'human', url: 'https://y/1', title: 'Human', ours: false, firstSeen: 4 },
+  ]
+  const close = tabsToClose(rows, { keepId: 'c', budget: 2, now: clockNow })
+  check(close.length === 1 && close[0] === 'a', 'over budget closes the oldest of ours', JSON.stringify(close))
+  check(!close.includes('human'), 'a tab the user opened is never closed')
+}
+
+{
+  const rows = [
+    { id: 'a', url: 'https://x/1', title: '1', ours: true, firstSeen: 1 },
+    { id: 'b', url: 'https://x/2', title: '2', ours: true, firstSeen: 2 },
+  ]
+  check(tabsToClose(rows, { keepId: 'b', budget: 3, now: clockNow }).length === 0, 'two tabs fit inside a budget of three')
+}
 
 // ---- renderer flow runner -------------------------------------------------
 
@@ -153,7 +191,6 @@ function fakeRenderer() {
   return { call, calls }
 }
 
-// 6. A batch runs step by step instead of refusing for lack of a bridge.
 {
   const renderer = fakeRenderer()
   const result = await runFlow(renderer, [
@@ -169,7 +206,6 @@ function fakeRenderer() {
   check(renderer.calls.some((row) => row.op === 'browser.click' && typeof row.args.x === 'number'), 'a tap resolved to coordinates and clicked')
 }
 
-// 7. A failing step names itself and keeps what already ran.
 {
   const renderer = fakeRenderer()
   renderer.call = async (op, args) => {

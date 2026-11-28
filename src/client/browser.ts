@@ -168,47 +168,83 @@ async function driveWebview(webview: any, url: string): Promise<any> {
   return { ok: true, url: finalUrl || url, title: title || '' }
 }
 
+/** The webview inside one sidebar tab, if that tab is rendered. */
+function tabWebviewById(tabId: string): any {
+  try {
+    const container = document.querySelector(`[data-sidebar-right-tab="${CSS.escape(tabId)}"]`)
+    return container ? container.querySelector('webview[data-sidebar-browser-frame="webview"]') : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The browser tabs that belong to one conversation, newest state first.
+ *
+ * Driving "whatever webview is on screen" is how a tool call could act on the
+ * conversation the user had switched to. The sidebar keeps the session on each
+ * tab, so the conversation's own tabs can be asked for by name.
+ */
+function sessionTabs(ctx: any, sessionId: string): Array<{ tabId: string; webview: any }> {
+  const sidebar = ctx?.get?.('sidebarRight')
+  const store = sidebar?.openTabs
+  const snapshot = typeof store?.getSnapshot === 'function' ? store.getSnapshot() : []
+  const rows = (Array.isArray(snapshot) ? snapshot : []).filter((tab: any) => tab?.kind === 'browser'
+    && (sessionId === '' || tab.sessionId === sessionId))
+  const found: Array<{ tabId: string; webview: any }> = []
+  for (const row of rows) {
+    const webview = tabWebviewById(String(row.tabId))
+    if (webview !== null) found.push({ tabId: String(row.tabId), webview })
+  }
+  return found
+}
+
+function tabIdOf(ctx: any, webview: any, sessionId: string): string {
+  for (const candidate of sessionTabs(ctx, sessionId)) {
+    if (candidate.webview === webview) return candidate.tabId
+  }
+  return ''
+}
+
 export async function openInBuiltinBrowser(ctx: any, args: any): Promise<any> {
   const url = String(args?.url ?? '').trim()
   if (!/^https?:\/\//i.test(url)) throw new Error('Only absolute http(s) URLs are supported.')
 
   const sessionId = String(args?.sessionId ?? '')
   const sidebar = ctx.get('sidebarRight')
+  const wantNewTab = args?.newTab === true
 
   // Reuse first. Passing the URL to `openTabIn` on every call is what placed a
-  // new tab each time — one task ended with twenty, eight of them blank. A page
-  // this conversation already shows is navigated, not duplicated.
-  const existing = findBrowserWebview()
-  if (existing && existing.tagName === 'WEBVIEW' && args?.newTab !== true) {
-    return await driveWebview(existing, url)
+  // new tab each time — one task ended with twenty, eight of them blank. Only an
+  // explicit `newTab` creates another page.
+  if (!wantNewTab) {
+    const owned = sessionTabs(ctx, sessionId)
+    if (owned.length > 0) {
+      const result = await driveWebview(owned[0].webview, url)
+      return { ...result, tabId: owned[0].tabId, created: false }
+    }
+    const visible = findBrowserWebview()
+    if (visible && visible.tagName === 'WEBVIEW' && sessionId === '') {
+      const result = await driveWebview(visible, url)
+      return { ...result, tabId: '', created: false }
+    }
   }
 
   if (sessionId && sidebar && typeof sidebar.openTabIn === 'function') {
     sidebar.openTabIn(sessionId, 'browser', { params: { url } })
-    const appeared = await waitForBrowserWebview(12000).catch(() => undefined)
-    if (appeared && appeared.tagName === 'WEBVIEW') return await driveWebview(appeared, url)
-    await new Promise((resolve) => setTimeout(resolve, 1200))
-    return { ok: true, url, title: '' }
-  }
-
-  let webview = existing
-  if (webview && args?.newTab === true && sidebar && typeof sidebar.openTab === 'function') {
+  } else if (sidebar && typeof sidebar.openTab === 'function') {
     sidebar.openTab('browser', { params: { url } })
-    webview = await waitForBrowserWebview(12000)
-  }
-  if (!webview) {
-    if (!sidebar || typeof sidebar.openTab !== 'function') {
-      throw new Error('The right sidebar service is unavailable in this page.')
-    }
-    sidebar.openTab('browser', { params: { url } })
-    webview = await waitForBrowserWebview(12000)
+  } else {
+    throw new Error('The right sidebar service is unavailable in this page.')
   }
 
-  if (webview.tagName !== 'WEBVIEW') {
-    throw new Error('The sidebar browser is not a desktop webview; browser automation is unavailable here.')
+  const appeared = await waitForBrowserWebview(12000).catch(() => undefined)
+  if (appeared && appeared.tagName === 'WEBVIEW') {
+    const result = await driveWebview(appeared, url)
+    return { ...result, tabId: tabIdOf(ctx, appeared, sessionId), created: true }
   }
-
-  return await driveWebview(webview, url)
+  await new Promise((resolve) => setTimeout(resolve, 1200))
+  return { ok: true, url, title: '', tabId: '', created: true }
 }
 
 export async function ensureBrowserForSite(ctx: any, site: string, sessionId = ''): Promise<any> {
@@ -216,10 +252,11 @@ export async function ensureBrowserForSite(ctx: any, site: string, sessionId = '
   if (host === '') throw new Error('A site host is required to fill credentials.')
   const sidebar = ctx.get('sidebarRight')
 
-  // Same rule as open: a page already on screen is driven, not duplicated. This
+  // Same rule as open: this conversation's page is driven, not duplicated. This
   // path used to call `openTabIn` on every sign-in, which is why one login left
   // three copies of the same login page.
-  const shown = findBrowserWebview()
+  const owned = sessionTabs(ctx, sessionId)
+  const shown = owned.length > 0 ? owned[0].webview : undefined
   if (shown && shown.tagName === 'WEBVIEW') {
     await waitForDomReady(shown, 12000)
     const current = typeof shown.getURL === 'function' ? String(shown.getURL() ?? '') : ''

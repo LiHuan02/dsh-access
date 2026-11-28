@@ -139,14 +139,32 @@ export async function runCdpOp(op: string, args: any, exec: any): Promise<any | 
       if (url === '') return { ok: false, error: 'url is required' }
       // `sessionFor` already resolved (and reused) this conversation's page. A
       // second ensure with the target would place another tab, and that single
-      // line is why one task used to leave twenty.
-      const current = await page.url(id)
-      if (current !== url && !sameTarget(current, url)) {
-        await page.navigate(id, url, 30_000)
+      // line is why one task used to leave twenty. `newTab` is the one explicit
+      // request for another page, and it is the only path that creates one.
+      let targetId = id
+      let created = false
+      if (args?.newTab === true) {
+        const existing = await page.inventory()
+        if (existing.length > 0) {
+          const fresh = await page.newPage(url)
+          if (fresh !== undefined) {
+            targetId = fresh
+            created = true
+          }
+        }
       }
-      await page.show(id)
-      await page.collectIdle(id).catch(() => 0)
-      return { ok: true, url: (await page.url(id)) || url, title: await page.title(id) }
+      const current = await page.url(targetId)
+      if (created || (current !== url && !sameTarget(current, url))) {
+        await page.navigate(targetId, url, 30_000)
+      }
+      await page.show(targetId)
+      return {
+        ok: true,
+        url: (await page.url(targetId)) || url,
+        title: await page.title(targetId),
+        tabId: `tab:${targetId}`,
+        created,
+      }
     }
     case 'browser.eval': {
       const expression = String(args?.expression ?? '')

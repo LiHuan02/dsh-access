@@ -260,6 +260,29 @@ export class SidebarPage {
     throw new Error('this conversation has no browser page yet — open the Browser tab in the sidebar once, then retry')
   }
 
+  /**
+   * A brand-new page for this conversation, at `url` when given.
+   *
+   * `ensure` deliberately reuses; this is the explicit "I want another tab"
+   * path, and it is the only place the bridge is asked with a URL.
+   */
+  async newPage(url?: string): Promise<number | undefined> {
+    const id = await this.askBridge(url)
+    if (id === undefined) return undefined
+    if (!(await this.alive(id))) return undefined
+    return id
+  }
+
+  /** Close one page of this conversation. */
+  async closePage(id: number): Promise<boolean> {
+    try {
+      const answer = await this.bridge.call('closePage', { owner: this.owner, id }, 5_000)
+      return answer?.ok === true
+    } catch {
+      return false
+    }
+  }
+
   /** The pages this conversation's sidebar currently holds. */
   async inventory(): Promise<{ id: number; url: string; title: string }[]> {
     try {

@@ -3,6 +3,32 @@
 All notable changes to this plugin are recorded here. The version in
 `package.json` is what the DSH plugin manager and the plugin market show.
 
+## 0.3.3 — 2026-11-28
+
+Tabs, properly this time. The review counted twenty after one task; 0.3.1 fixed
+the CDP half, 0.3.2 the renderer half, and this release makes the policy one
+thing instead of two behaviours.
+
+### Tab policy
+
+- **One page per conversation, reused.** Navigating drives the page the
+  conversation already shows; only `newTab: true` adds one. This is the model the
+  Playwright and Chrome DevTools MCP servers use — navigate drives the current
+  page, tabs are explicit.
+- **At most three agent tabs, and only ours are ever closed.** The oldest of the
+  agent's own tabs goes first when the budget is exceeded; a tab the human opened
+  with a page in it is never a candidate.
+- **Blank leftovers age out.** A tab that has shown nothing for 45 seconds is
+  collected; a blank tab nobody claims is adopted first, so pages left by older
+  builds disappear too.
+- **Renderer operations are scoped to the conversation.** The webview path used
+  to drive "whatever is on screen", which could act on another conversation's page
+  after a switch; it now asks the sidebar for this session's tabs.
+- **One browser call at a time per conversation.** Opens and batches queue behind
+  each other, so two flows cannot race for the same page.
+- Both carriers implement the same rules (`sameTarget`/`samePage`, one
+  `tab-policy.ts` decision), and the review suite covers the budget, ownership and
+  idle cases (31 checks).
 ## 0.3.2 — 2026-11-28
 
 ### Browser
