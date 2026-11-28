@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { registerTool } from './compat.js'
 import { runCdpOp } from './browser-cdp.js'
+import { runFlow } from './browser-flow.js'
+import { resolveCarrier } from './sidebar-cdp.js'
 
 type Request = (op: string, args: any, waitMs?: number) => Promise<any>
 
@@ -54,8 +56,32 @@ export function registerBrowserTools(
     return await request(op, args, timeoutMs)
   }
 
-  const register = (definition: any, label: string): void => {
-    // One toolset, whatever carrier answers underneath: the desktop bridge
+  /** One line the model can read: which carrier answered, and how many tabs exist. */
+  const headerFor = async (exec: any): Promise<string> => {
+    const { carrier, probe } = await resolveCarrier()
+    const parts = [`Carrier: ${carrier}`]
+    if (probe.state !== 'ready') parts.push(`bridge: ${probe.state}`)
+    try {
+      const listed = await dispatch('browser.tabs', { action: 'list' }, exec, 8000)
+      const tabs = Array.isArray(listed?.tabs) ? listed.tabs : []
+      const idle = tabs.filter((tab: any) => !tab?.url || tab.url === 'about:blank' || /^untitled/i.test(String(tab?.title ?? ''))).length
+      parts.push(`tabs: ${tabs.length}${idle > 0 ? ` (${idle} idle)` : ''}`)
+    } catch {
+      // the count is a convenience; a carrier that cannot list tabs still reads
+    }
+    return `${parts.join(' · ')}\n`
+  }
+
+  const safeJson = (value: unknown): any => {
+    if (typeof value !== 'string') return {}
+    try {
+      return JSON.parse(value)
+    } catch {
+      return {}
+    }
+  }
+
+  const register = (definition: any, label: string): void => {    // One toolset, whatever carrier answers underneath: the desktop bridge
     // drives the official sidebar panel, and the renderer webview takes over
     // when no bridge is installed. Registering unconditionally is deliberate —
     // gating these behind "no other browser plugin" left the model holding a
@@ -109,9 +135,10 @@ export function registerBrowserTools(
 
   register({
     name: 'access_browser_snapshot',
-    description: 'Return an actionable snapshot of the current sidebar browser page: interactive elements with stable refs, headings, links, inputs and buttons. Take a snapshot before clicking or typing, and take a new one after the page changes. Password fields appear as [password] with their value redacted; never type into them with access_browser_type — use access_login instead.',
+    description: 'Return an actionable snapshot of the current sidebar browser page: interactive elements with stable refs, headings, links, inputs and buttons. Take a snapshot before clicking or typing, and take a new one after the page changes. Password fields appear as [password] with their value redacted; never type into them with access_browser_type — use access_login instead. Pass selector to snapshot one region (a dashboard main area, a dialog) instead of the whole page. The first line reports the carrier that answered and the tab count.',
     parameters: {
       maxNodes: { type: 'number', description: 'Maximum nodes to include (default 400, max 2000).' },
+      selector: { type: 'string', description: 'Optional CSS selector: snapshot only this element instead of the whole page.' },
     },
     output: {
       schema: {
@@ -132,7 +159,19 @@ export function registerBrowserTools(
     execute: async (args: any, exec: any) => {
       exec.signal.throwIfAborted()
       try {
-        return await dispatch('browser.snapshot', { maxNodes: Number(args?.maxNodes) || 400 }, exec)
+        const selector = String(args?.selector ?? '').trim()
+        if (selector !== '') {
+          const scoped = await dispatch('browser.eval', {
+            expression: `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return ''; const rows = Array.from(el.querySelectorAll('a,button,input,select,textarea,[role=button]')).slice(0, Number(${Number(args?.maxNodes) || 400})).map((node, index) => '[' + (index + 1) + '] ' + node.tagName.toLowerCase() + ' "' + String(node.innerText || node.value || node.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 80) + '"'); return JSON.stringify({ text: el.innerText || '', rows }) })()`,
+          }, exec, 30000)
+          if (scoped?.ok !== true) return { ok: false, error: scoped?.error ?? 'the scoped snapshot failed' }
+          const parsed = safeJson(scoped.value)
+          const body = [Array.isArray(parsed?.rows) && parsed.rows.length > 0 ? `Interactive:\n${parsed.rows.join('\n')}` : '', parsed?.text ? `Text:\n${parsed.text}` : ''].filter(Boolean).join('\n\n')
+          return { ok: true, url: '', title: '', text: `${await headerFor(exec)}${body}` }
+        }
+        const result = await dispatch('browser.snapshot', { maxNodes: Number(args?.maxNodes) || 400 }, exec)
+        if (result?.ok === true) result.text = `${await headerFor(exec)}${result.text ?? ''}`
+        return result
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
@@ -141,9 +180,10 @@ export function registerBrowserTools(
 
   register({
     name: 'access_browser_read',
-    description: 'Return the visible text of the current sidebar browser page (trimmed and length-capped). Use it to read articles, documentation or search results; use access_browser_snapshot when you need to click or type.',
+    description: 'Return the visible text of the current sidebar browser page (trimmed and length-capped). Use it to read articles, documentation or search results; use access_browser_snapshot when you need to click or type. Pass selector to read one region (main content, a panel) without the navigation around it. The first line reports the carrier that answered.',
     parameters: {
       maxChars: { type: 'number', description: 'Maximum characters (default 12000, max 60000).' },
+      selector: { type: 'string', description: 'Optional CSS selector: read only this element instead of the whole page.' },
     },
     output: {
       schema: {
@@ -164,7 +204,20 @@ export function registerBrowserTools(
     execute: async (args: any, exec: any) => {
       exec.signal.throwIfAborted()
       try {
-        return await dispatch('browser.read', { maxChars: Number(args?.maxChars) || 12000 }, exec)
+        const selector = String(args?.selector ?? '').trim()
+        const maxChars = Number(args?.maxChars) || 12000
+        if (selector !== '') {
+          const scoped = await dispatch('browser.eval', {
+            expression: `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el ? (el.innerText || '').slice(0, ${Math.min(maxChars, 60000)}) : '' })()`,
+          }, exec, 30000)
+          if (scoped?.ok !== true) return { ok: false, error: scoped?.error ?? 'the scoped read failed' }
+          const text = typeof scoped.value === 'string' ? scoped.value : ''
+          if (text === '') return { ok: false, error: `nothing matched selector ${selector}` }
+          return { ok: true, url: '', title: '', text: `${await headerFor(exec)}${text}` }
+        }
+        const result = await dispatch('browser.read', { maxChars }, exec)
+        if (result?.ok === true) result.text = `${await headerFor(exec)}${result.text ?? ''}`
+        return result
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
@@ -400,7 +453,7 @@ export function registerBrowserTools(
             ref: Number(args?.ref) || 0,
           }, exec)
         }
-        return { ok: false, error: `Unknown file action: ${action}` }
+        return { ok: false, error: `Unknown file action: ${action}. Valid actions are "upload" and "download".` }
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
@@ -428,13 +481,20 @@ export function registerBrowserTools(
           factor: { type: 'number' },
           matched: { type: 'string' },
           elapsedMs: { type: 'number' },
+          x: { type: 'number' },
+          y: { type: 'number' },
+          text: { type: 'string' },
           error: { type: 'string' },
         },
       },
       render: textRender((value) => {
         if (value?.ok !== true) return `View action failed: ${value?.error ?? 'unknown error'}`
         if (typeof value.factor === 'number') return `Zoom set to ${value.factor}.`
-        if (typeof value.matches === 'number') return `Found ${value.matches} match(es); active match ${value.activeMatchOrdinal}.`
+        if (typeof value.matches === 'number') {
+          const where = typeof value.x === 'number' && typeof value.y === 'number' ? ` at ${Math.round(value.x)},${Math.round(value.y)}` : ''
+          const snippet = typeof value.text === 'string' && value.text !== '' ? ` — "${value.text}"` : ''
+          return `Found ${value.matches} match(es)${where}${snippet}.`
+        }
         return `Matched ${value.matched ?? 'condition'} after ${value.elapsedMs ?? 0}ms.`
       }),
     },
@@ -506,7 +566,7 @@ export function registerBrowserTools(
 
   register({
     name: 'access_browser_do',
-    description: 'Run a whole browser flow in ONE call: a list of steps executed in order, stopping at the first that cannot proceed. Use this instead of one tool call per click — every separate call costs a model turn and a settle probe, while these steps cost one DevTools round trip each. Step keys: {"open":"https://…"}, {"tap":{"by":"text","value":"Sign in"}}, {"field":{"target":{"by":"css","value":"#email"},"text":"a@b.c","submit":true}}, {"type":"text into the focused element"}, {"key":"Enter"}, {"scroll":600}, {"sleep_ms":500}, {"wait_text":"Done"}, {"wait_gone":"Loading"}, {"wait_url":"/account"}, {"wait_idle":{}}, {"eval":"(() => …)()"} (return value comes back in steps[]), {"check":{"text":"…"|"selector":"…"|"url":"…"}}. Targets may be {"by":"css"|"text"|"xpath"|"ref"}. Needs the desktop bridge; without it use the individual access_browser_* tools.',
+    description: 'Run a whole browser flow in ONE call: a list of steps executed in order, stopping at the first that cannot proceed. Use this instead of one tool call per click — every separate call costs a model turn and a settle probe, while these steps cost one DevTools round trip each. Step keys: {"open":"https://…"}, {"tap":{"by":"text","value":"Sign in"}}, {"field":{"target":{"by":"css","value":"#email"},"text":"a@b.c","submit":true}}, {"type":"text into the focused element"}, {"key":"Enter"}, {"scroll":600}, {"sleep_ms":500}, {"wait_text":"Done"}, {"wait_gone":"Loading"}, {"wait_url":"/account"}, {"wait_idle":{}}, {"eval":"(() => …)()"} (return value comes back in steps[]), {"check":{"text":"…"|"selector":"…"|"url":"…"}}. Targets may be {"by":"css"|"text"|"xpath"|"ref"}. Works on both carriers: over Chrome DevTools Protocol when the desktop bridge is up, and step-by-step in the built-in sidebar webview otherwise.',
     parameters: {
       steps: {
         type: 'array',
@@ -534,18 +594,18 @@ export function registerBrowserTools(
     },
     execute: async (args: any, exec: any) => {
       exec.signal.throwIfAborted()
+      const steps = Array.isArray(args?.steps) ? args.steps : []
       try {
-        // Batching is a CDP affordance: it needs the desktop bridge. The renderer
-        // webview carrier has no step runner, and pretending otherwise would turn
-        // one clear message into a stack of half-run flows.
-        const result = await runCdpOp('browser.do', { steps: Array.isArray(args?.steps) ? args.steps : [] }, exec)
-        if (result === undefined) {
-          return {
-            ok: false,
-            error: 'Batching needs the desktop bridge (the dsh-builtin-browser bridge must be installed and running). Without it, call the individual access_browser_* tools step by step.',
-          }
-        }
-        return result
+        const result = await runCdpOp('browser.do', { steps }, exec)
+        if (result !== undefined) return result
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      // No bridge: the same steps run on the renderer carrier, one at a time.
+      // A batch is only a sequence, so refusing it here would be a capability
+      // gap dressed up as a limitation.
+      try {
+        return await runFlow({ call: (op, value, timeoutMs) => dispatch(op, value, exec, timeoutMs) }, steps)
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }

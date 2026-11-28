@@ -1,5 +1,5 @@
 import { setLocale, t } from './i18n'
-import { autoFill, closeCardIf, initStore, openAddCard, openLogin, resendConnectorKey, siteList, statusPayload } from './store'
+import { autoFill, closeCardIf, initStore, openAddCard, openLogin, resendConnectorKey, secretNames, secretValue, siteList, statusPayload } from './store'
 import { ensureBrowserForSite, openInBuiltinBrowser } from './browser'
 import {
   browserAction,
@@ -7,6 +7,7 @@ import {
   browserFile,
   browserHistory,
   browserKey,
+  browserEval,
   browserRead,
   browserScreenshot,
   browserScroll,
@@ -120,6 +121,7 @@ export function apply(ctx: any): void {
     ['browser.history', (args) => browserHistory(args)],
     ['browser.snapshot', (args) => browserSnapshot(args)],
     ['browser.read', (args) => browserRead(args)],
+    ['browser.eval', (args) => browserEval(args)],
     ['browser.click', (args) => browserClick(args)],
     ['browser.type', (args) => browserType(args)],
     ['browser.key', (args) => browserKey(args)],
@@ -131,6 +133,11 @@ export function apply(ctx: any): void {
     ['browser.screenshot', (args) => browserScreenshot(args)],
     ['vault.status', async () => statusPayload()],
     ['vault.sites', async () => siteList()],
+    ['secret.list', async () => ({ ok: true, names: secretNames() })],
+    ['secret.get', async (args) => {
+      const result = secretValue(String(args?.name ?? ''))
+      return result.ok === true ? { ok: true, value: result.value ?? '' } : { ok: false, error: result.error ?? 'no such secret' }
+    }],
     ['connector.key.request', async () => ({ ok: await resendConnectorKey() })],
     ['login.auto', async (args) => autoFill(
       String(args?.site ?? ''),

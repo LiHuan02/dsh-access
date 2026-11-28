@@ -203,6 +203,9 @@ export type PanelMounter = (owner: string, url?: string) => Promise<void>
 
 let mounter: PanelMounter | undefined
 
+/** When each blank page was first seen, for the idle collector. */
+const seenAt = new Map<string, number>()
+
 /** Let the host contribute "open the browser tab in this conversation". */
 export function setPanelMounter(fn: PanelMounter | undefined): void {
   mounter = fn
@@ -231,7 +234,11 @@ export class SidebarPage {
     const deadline = Date.now() + budgetMs
     let askedRenderer = false
     while (Date.now() < deadline) {
-      const id = (await this.askBridge(url)) ?? (await this.fromList(url))
+      // Ask the panel to REUSE this conversation's page. Passing the target here
+      // made every open() place a new tab: the shell treats a URL as "open this
+      // somewhere" rather than "make sure it shows this". Navigation is the
+      // caller's job, after it has a page.
+      const id = (await this.askBridge()) ?? (await this.fromList(url))
       if (id !== undefined) {
         if (await this.alive(id)) return id
         const fresh = await this.recover(url, id)
@@ -251,6 +258,57 @@ export class SidebarPage {
       await new Promise((resolve) => setTimeout(resolve, 700))
     }
     throw new Error('this conversation has no browser page yet — open the Browser tab in the sidebar once, then retry')
+  }
+
+  /** The pages this conversation's sidebar currently holds. */
+  async inventory(): Promise<{ id: number; url: string; title: string }[]> {
+    try {
+      const listed = await this.bridge.call('list', { owner: this.owner }, 8_000)
+      const pages = Array.isArray(listed?.sidebar) ? listed.sidebar : []
+      return pages
+        .filter((row: any) => row?.type === 'webview' && Number(row?.id) > 0)
+        .map((row: any) => ({ id: Number(row.id), url: String(row?.url ?? ''), title: String(row?.title ?? '') }))
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Close blank pages this conversation left behind.
+   *
+   * The shell never collects them: a page that was replaced, or one the agent
+   * opened and navigated away from, stays as `(untitled)` until somebody looks.
+   * A tab is only closed once it has been seen blank for a while, so a page that
+   * is still loading is never mistaken for an idle one.
+   */
+  async collectIdle(keep: number, olderThanMs = 45_000): Promise<number> {
+    const pages = await this.inventory()
+    const now = Date.now()
+    let closed = 0
+    for (const page of pages) {
+      if (page.id === keep) continue
+      const blank = page.url === '' || page.url === 'about:blank' || /^about:blank#/.test(page.url)
+      const untitled = page.title === '' || page.title === 'about:blank' || /^untitled/i.test(page.title) || /^about:blank#/.test(page.title)
+      if (!blank && !untitled) {
+        seenAt.delete(`${this.owner}:${page.id}`)
+        continue
+      }
+      const key = `${this.owner}:${page.id}`
+      const first = seenAt.get(key)
+      if (first === undefined) {
+        seenAt.set(key, now)
+        continue
+      }
+      if (now - first < olderThanMs) continue
+      try {
+        await this.bridge.call('closePage', { owner: this.owner, id: page.id }, 5_000)
+        seenAt.delete(key)
+        closed += 1
+      } catch {
+        // a page that is not ours to close is not a reason to fail the call
+      }
+    }
+    return closed
   }
 
   /** One cheap round trip: is the renderer behind this page answering at all? */
@@ -417,3 +475,164 @@ export async function sidebarPage(owner: string): Promise<SidebarPage | undefine
   if (bridge === undefined) return undefined
   return new SidebarPage(bridge, trimmed)
 }
+
+/**
+ * What state the desktop bridge is actually in.
+ *
+ * Three failures look identical from a tool call — "the sidebar is not
+ * connected" — and need three different fixes: nothing installed, an endpoint
+ * file left behind by a shell that has since exited, and a live process with a
+ * token the shell no longer honours. This reads the file, the port and the pid,
+ * then shakes hands, so a caller can say which one it is instead of passing a
+ * third party's message through.
+ */
+export type BridgeState = 'missing' | 'unreadable' | 'stale' | 'dead' | 'bad-token' | 'ready'
+
+export interface BridgeProbe {
+  state: BridgeState
+  path: string
+  port?: number
+  pid?: number
+  startedAt?: string
+  updatedAt?: string
+  portListening: boolean
+  pidAlive: boolean
+  protocol?: number
+  detail: string
+  /** What the reader should do about it, in one sentence. */
+  next: string
+}
+
+function pidRunning(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM means the process exists and belongs to somebody else.
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+async function portAnswers(port: number, timeoutMs = 1_500): Promise<boolean> {
+  return await new Promise<boolean>((resolve) => {
+    const socket = connect(port, '127.0.0.1')
+    const done = (value: boolean): void => {
+      socket.removeAllListeners()
+      socket.destroy()
+      resolve(value)
+    }
+    socket.setTimeout(timeoutMs, () => done(false))
+    socket.once('error', () => done(false))
+    socket.once('connect', () => done(true))
+  })
+}
+
+/** Read the endpoint file without trusting it: a stale file is a normal state. */
+export async function probeBridge(path = bridgeEndpointPath()): Promise<BridgeProbe> {
+  const base: BridgeProbe = {
+    state: 'missing',
+    path,
+    portListening: false,
+    pidAlive: false,
+    detail: 'no desktop bridge endpoint file',
+    next: 'Install the shared browser and its sidebar bridge (Settings → Access → Browser engine), then restart DSH.',
+  }
+  let raw: string
+  try {
+    raw = await readFile(path, 'utf8')
+  } catch {
+    return base
+  }
+  let parsed: any
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return { ...base, state: 'unreadable', detail: 'the endpoint file is not readable JSON', next: 'Delete the endpoint file and reinstall the bridge from Settings → Access → Browser engine.' }
+  }
+  const port = Number(parsed?.port)
+  const pid = Number(parsed?.pid)
+  const endpoint = {
+    port: Number.isFinite(port) ? port : undefined,
+    pid: Number.isFinite(pid) ? pid : undefined,
+    startedAt: typeof parsed?.startedAt === 'string' ? parsed.startedAt : undefined,
+    updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : undefined,
+  }
+  const probe: BridgeProbe = { ...base, ...endpoint }
+  probe.pidAlive = endpoint.pid !== undefined && pidRunning(endpoint.pid)
+  probe.portListening = endpoint.port !== undefined && await portAnswers(endpoint.port)
+
+  if (!probe.portListening && !probe.pidAlive) {
+    return {
+      ...probe,
+      state: 'stale',
+      detail: `the endpoint file points at port ${endpoint.port ?? '?'} and pid ${endpoint.pid ?? '?'}, neither of which exists any more`,
+      next: 'The bridge file is left over from a shell that has exited. Delete it, reinstall the bridge, and restart DSH.',
+    }
+  }
+  if (probe.pidAlive && !probe.portListening) {
+    return {
+      ...probe,
+      state: 'dead',
+      detail: `the shell process ${endpoint.pid} is alive but nothing is listening on port ${endpoint.port}`,
+      next: 'The shell did not start its bridge listener. Restart DSH; if it persists, reinstall the bridge.',
+    }
+  }
+  // The port listens: the only question left is whether the token is the one the
+  // shell currently honours (a restart rotates it and leaves the old file here).
+  try {
+    const connection = new BridgeConnection({ port: endpoint.port as number, token: String(parsed?.token ?? '') })
+    try {
+      const answer = await connection.call('version', {}, 2_500)
+      return {
+        ...probe,
+        state: 'ready',
+        protocol: Number(answer?.protocol) || undefined,
+        detail: `bridge is answering on port ${endpoint.port} (protocol ${answer?.protocol ?? '?'})`,
+        next: 'No action needed.',
+      }
+    } finally {
+      connection.close()
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (/token/i.test(message)) {
+      return {
+        ...probe,
+        state: 'bad-token',
+        detail: 'the bridge is listening but rejected the stored token',
+        next: 'The shell rotated its token. Reinstall the bridge (or restart DSH) so the endpoint file matches the running shell.',
+      }
+    }
+    return {
+      ...probe,
+      state: 'dead',
+      detail: `the port accepts connections but the bridge did not answer (${message})`,
+      next: 'Restart DSH; if the bridge still does not answer, reinstall it from Settings → Access → Browser engine.',
+    }
+  }
+}
+
+let probeCache: { at: number; probe: BridgeProbe } | undefined
+
+/** The probe, cached briefly: callers ask on every browser action. */
+export async function bridgeProbeCached(ttlMs = 5_000): Promise<BridgeProbe> {
+  if (probeCache !== undefined && Date.now() - probeCache.at < ttlMs) return probeCache.probe
+  const probe = await probeBridge()
+  probeCache = { at: Date.now(), probe }
+  return probe
+}
+
+/** Forget the cached probe, after anything that could change it. */
+export function invalidateBridgeProbe(): void {
+  probeCache = undefined
+}
+
+/** Which carrier a browser call will actually use right now. */
+export type Carrier = 'cdp' | 'webview'
+
+export async function resolveCarrier(): Promise<{ carrier: Carrier; probe: BridgeProbe }> {
+  const probe = await bridgeProbeCached()
+  return { carrier: probe.state === 'ready' ? 'cdp' : 'webview', probe }
+}
+

@@ -541,3 +541,28 @@ export async function browserScreenshot(_args: any): Promise<any> {
     }
   }
 }
+
+/**
+ * Evaluate one expression in the sidebar page and bring its value back.
+ *
+ * The renderer carrier has no DevTools protocol, so this is the only way to ask
+ * the page a question — and it is what lets the same flow vocabulary run on both
+ * carriers instead of failing when the bridge is missing.
+ */
+export async function browserEval(args: any): Promise<any> {
+  const expression = String(args?.expression ?? '')
+  if (expression.trim() === '') return { ok: false, error: 'expression is required' }
+  const webview = await readyWebview()
+  try {
+    const value = await webview.executeJavaScript(expression, true)
+    if (value === undefined) return { ok: true, value: null }
+    if (typeof value === 'string') return { ok: true, value }
+    try {
+      return { ok: true, value: JSON.stringify(value) }
+    } catch {
+      return { ok: true, value: String(value) }
+    }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}

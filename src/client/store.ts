@@ -36,6 +36,7 @@ export interface AddCard {
   site?: string
   label?: string
   username?: string
+  kind?: 'site' | 'secret'
   source?: 'tool' | 'composer'
   sessionId?: string
   open?: boolean
@@ -499,17 +500,20 @@ export async function addEntry(input: {
   password: string
   notes?: string
   totp?: string
+  kind?: 'site' | 'secret'
 }): Promise<Entry | undefined> {
   if (state.status !== 'unlocked') return undefined
-  const site = hostOf(input.site) || input.site.trim()
+  const kind = input.kind === 'secret' ? 'secret' : 'site'
+  // A secret is named, not hosted: normalising it as a host would eat the name.
+  const site = kind === 'secret' ? String(input.site ?? '').trim() : (hostOf(input.site) || input.site.trim())
   if (site === '' || input.password === '') {
-    set({ error: 'Site and password are required.' })
+    set({ error: kind === 'secret' ? 'A name and a value are required.' : 'Site and password are required.' })
     return undefined
   }
   const now = Date.now()
   // The first account saved for a site becomes its primary account; later ones
   // need an explicit choice (or the user names the account in the request).
-  const firstForSite = matchEntries(state.entries, site).length === 0
+  const firstForSite = kind === 'site' && matchEntries(state.entries, site).length === 0
   const entry: Entry = {
     id: randomId(),
     site,
@@ -522,6 +526,7 @@ export async function addEntry(input: {
     updatedAt: now,
     useCount: 0,
     primary: firstForSite || undefined,
+    kind: kind === 'secret' ? 'secret' : undefined,
   }
   // Do NOT clear the card here: the caller reports the save back to the host,
   // and that report needs state.card to still exist. Clearing it first is what
@@ -606,13 +611,13 @@ export async function setPrimary(id: string): Promise<void> {
   await save()
 }
 
-export function openAddCard(info: { site?: string; label?: string; username?: string; sessionId?: string } = {}, source: 'tool' | 'composer' = 'tool'): { requestId: string; site: string } {
+export function openAddCard(info: { site?: string; label?: string; username?: string; sessionId?: string; kind?: 'site' | 'secret' } = {}, source: 'tool' | 'composer' = 'tool'): { requestId: string; site: string } {
   const site = hostOf(info.site ?? '') || hostOf(activeBrowserUrl())
   const id = randomId()
   // Open the floating card straight away. A tool-sourced card used to stay
   // "closed" and rely on a chip inside the tool row, which is collapsed inside
   // the reasoning block — the user saw no card at all.
-  set({ card: { id, site, label: info.label, username: info.username, source, sessionId: info.sessionId, open: true }, pendingLogin: undefined, error: undefined })
+  set({ card: { id, site, label: info.label, username: info.username, kind: info.kind === 'secret' ? 'secret' : undefined, source, sessionId: info.sessionId, open: true }, pendingLogin: undefined, error: undefined })
   return { requestId: id, site }
 }
 
@@ -809,7 +814,8 @@ export async function autoFill(
     await tryAutoUnlock().catch(() => false)
   }
   if (state.status !== 'unlocked') return { ok: false, status: 'locked' }
-  const matches = matchEntries(state.entries, site)
+  // Agent secrets share the vault but never take part in a login fill.
+  const matches = matchEntries(state.entries.filter((item) => item.kind !== 'secret'), site)
   if (matches.length === 0) return { ok: false, status: 'no-credential' }
   const wanted = String(account ?? '').trim().toLowerCase()
   const pool = wanted === ''
@@ -885,10 +891,34 @@ export function siteList(): { locked: boolean; sites: Array<{ site: string; labe
   if (state.status !== 'unlocked') return { locked: true, sites: [] }
   return {
     locked: false,
-    sites: state.entries.map((entry) => ({
+    sites: state.entries.filter((entry) => entry.kind !== 'secret').map((entry) => ({
       site: entry.site,
       label: entry.label,
       username: maskUsername(entry.username),
     })),
   }
+}
+
+/**
+ * The value of one agent secret, for a single host call.
+ *
+ * Site credentials are matched by host and filled into a page; a secret is
+ * addressed by name and handed to the host for the duration of one request, so
+ * the model can authenticate to an API without ever reading the token. The
+ * value never enters an entry listing, a tool result, or the log.
+ */
+export function secretValue(name: string): { ok: boolean; value?: string; error?: string } {
+  if (state.status !== 'unlocked') return { ok: false, error: 'The Access vault is locked.' }
+  const wanted = String(name ?? '').trim().toLowerCase()
+  if (wanted === '') return { ok: false, error: 'A secret name is required.' }
+  const entry = state.entries.find((item) => item.kind === 'secret'
+    && (item.site.toLowerCase() === wanted || item.label.toLowerCase() === wanted || item.id === name))
+  if (entry === undefined) return { ok: false, error: `No secret named "${name}" is saved.` }
+  return { ok: true, value: entry.password }
+}
+
+/** Names of the saved agent secrets, never their values. */
+export function secretNames(): string[] {
+  if (state.status !== 'unlocked') return []
+  return state.entries.filter((entry) => entry.kind === 'secret').map((entry) => entry.label || entry.site)
 }

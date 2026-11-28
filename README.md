@@ -59,8 +59,10 @@ Access drives the browser the user can see, and it does so itself. One toolset, 
 
 Both carriers act on the same visible page, and the choice is per call: nothing to configure, nothing to switch.
 
-- **Batching matters.** `access_browser_do` runs a whole flow — open, tap, field, key, wait_text, eval, check — in one call. Measured on a real sign-in-and-create-a-key task: 20+ separate tool calls took 45.6 s of wall time and failed; one batch took 2.4 s. Every separate call costs a model turn and a page settle probe.
-- **Refs come from a snapshot.** `access_browser_snapshot` numbers the interactive elements (`[3] button "Sign in"`); `click`/`type` take that number. A stale ref reports itself instead of clicking the wrong thing.
+- **Batching matters.** `access_browser_do` runs a whole flow — open, tap, field, key, wait_text, eval, check — in one call, on either carrier: over CDP when the bridge is up, step by step in the built-in webview otherwise. Measured on a real sign-in-and-create-a-key task: 20+ separate tool calls took 45.6 s of wall time and failed; one batch took 2.4 s.
+- **Tabs are reused, not spawned.** Opening a URL navigates the conversation's existing page instead of placing another one, and blank pages left behind by a replaced carrier are collected after a while. `snapshot`, `read` and `access_browser_status` report the carrier and the tab count, so a pile-up is visible before it hurts.
+- **Diagnose before guessing.** `access_browser_status` distinguishes no bridge, a bridge file left over from an exited shell, a dead listener, a rotated token and a healthy bridge, and says what to do. `access_install_browser_bridge` reports success only when the bridge answers afterwards — an accepted request that nothing acted on is a failure, not a success.
+- **Refs come from a snapshot.** `access_browser_snapshot` numbers the interactive elements (`[3] button "Sign in"`); `click`/`type` take that number. A stale ref reports itself instead of clicking the wrong thing. Pass `selector` to snapshot or read one region (main content, a dialog) instead of the whole dashboard.
 - **Installing the bridge (optional).** Settings → Access → Browser engine offers **Install the shared browser** (calls the Harness plugin manager with `dsh-builtin-browser`; the click is the consent and a failed run restores the profile manifest and lockfile) and then **Install the sidebar bridge and restart**. The bridge lives in the desktop app (`resources/app.asar` → `app.asar.before-bridge`), so it cannot be written while DSH runs: that button quits, writes and restarts the shell. A desktop upgrade restores the archive and the panel says `stale` — press the same button again.
 - **Several DSH Desktop installs live outside `%LOCALAPPDATA%\Programs`.** The bridge's own status route only looks there, so a custom install reports `missing` even when the bridge is fine; `ACCESS` reads the endpoint file instead (`~/.dsh/dsh-builtin-browser-bridge.json`), which is what actually drives the browser.
 
@@ -103,9 +105,11 @@ follow if part of another project is ever vendored in.
 
 ## Tools
 
-Credentials and connectors: `access_status`, `access_sites`, `access_page_state`, `access_credential_card`, `access_login`, `access_request_status`, `access_autofill`, `access_connectors`, `access_connector_call`, `access_install_browser_bridge`.
+Credentials and connectors: `access_status`, `access_sites`, `access_page_state`, `access_credential_card`, `access_login`, `access_request_status`, `access_autofill`, `access_connectors`, `access_connector_call`, `access_install_browser_bridge`, `access_secret_list`, `access_secret_call`.
 
-Browser: `access_browser_open`, `access_browser_snapshot`, `access_browser_read`, `access_browser_click`, `access_browser_type`, `access_browser_key`, `access_browser_scroll`, `access_browser_action`, `access_browser_file`, `access_browser_view`, `access_browser_tabs`, `access_browser_screenshot`, and `access_browser_do` for a whole flow in one call.
+Browser: `access_browser_status`, `access_browser_open`, `access_browser_snapshot`, `access_browser_read`, `access_browser_click`, `access_browser_type`, `access_browser_key`, `access_browser_scroll`, `access_browser_action`, `access_browser_file`, `access_browser_view`, `access_browser_tabs`, `access_browser_screenshot`, and `access_browser_do` for a whole flow in one call.
+
+**Agent secrets** are the second kind of vault entry: a token the agent may *use* but never read. Save one with `access_credential_card(kind=secret)`, then call an API with `access_secret_call`, writing `{{secret}}` where the credential belongs — the host substitutes it for that one request, drops it, and scrubs it from the response. Site logins keep taking part in autofill; secrets never do.
 
 ## Development
 
@@ -133,3 +137,5 @@ MIT — see [LICENSE](LICENSE). Third-party licences are listed in [THIRD_PARTY_
 
 A source build has no built-in Google OAuth client (the packaged build injects one from a gitignored `secrets.local.json`). Without it Gmail asks for your own client ID and secret in the connector form; every other connector works unchanged.
 
+
+Run `node tests/review.check.mjs` for the bridge state machine, tab-reuse rules and the renderer flow runner.

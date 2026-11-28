@@ -14,6 +14,8 @@ export interface Entry {
   useCount: number
   /** The account used by default for this site unless the user names another. */
   primary?: boolean
+  /** site fills logins; secret is a token the agent may use but never read. */
+  kind?: 'site' | 'secret'
 }
 
 export interface Box {

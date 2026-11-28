@@ -137,14 +137,24 @@ export async function runCdpOp(op: string, args: any, exec: any): Promise<any | 
     case 'browser.open': {
       const url = String(args?.url ?? '')
       if (url === '') return { ok: false, error: 'url is required' }
-      await page.ensure(url)
-      await page.navigate(id, url, 30_000)
+      // `sessionFor` already resolved (and reused) this conversation's page. A
+      // second ensure with the target would place another tab, and that single
+      // line is why one task used to leave twenty.
       const current = await page.url(id)
+      if (current !== url && !sameTarget(current, url)) {
+        await page.navigate(id, url, 30_000)
+      }
       await page.show(id)
-      return { ok: true, url: current !== '' ? current : url, title: await page.title(id) }
+      await page.collectIdle(id).catch(() => 0)
+      return { ok: true, url: (await page.url(id)) || url, title: await page.title(id) }
     }
-    case 'browser.snapshot': {
-      const raw = await page.evaluate(id, snapshotScript(Number(args?.maxNodes) || 400), 25_000)
+    case 'browser.eval': {
+      const expression = String(args?.expression ?? '')
+      if (expression.trim() === '') return { ok: false, error: 'expression is required' }
+      const value = await page.evaluate(id, expression, 30_000)
+      return { ok: true, value: value === undefined ? null : typeof value === 'string' ? value : JSON.stringify(value) }
+    }
+    case 'browser.snapshot': {      const raw = await page.evaluate(id, snapshotScript(Number(args?.maxNodes) || 400), 25_000)
       const data = parseSnapshot(raw)
       const blocks = [
         data.headings.length > 0 ? `Headings:\n${data.headings.join('\n')}` : '',
@@ -280,8 +290,38 @@ export async function runCdpOp(op: string, args: any, exec: any): Promise<any | 
       }
       if (action === 'find') {
         const text = String(args?.text ?? '')
-        const matches = await page.evaluate(id, `(() => { const body = document.body ? document.body.innerText : ''; return ${JSON.stringify(text)} === '' ? 0 : body.split(${JSON.stringify(text)}).length - 1 })()`)
-        return { ok: true, matches: Number(matches) || 0, activeMatchOrdinal: Number(matches) > 0 ? 1 : 0 }
+        // A match count nobody can act on is the wrong answer: scroll the first
+        // match into view and report where it is, so a find can be followed by a
+        // click instead of a full snapshot.
+        const raw = await page.evaluate(id, `(() => {
+          const want = ${JSON.stringify(text)}
+          if (want === '') return JSON.stringify({ matches: 0 })
+          const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT)
+          let hits = 0
+          let first = null
+          while (walker.nextNode()) {
+            const node = walker.currentNode
+            const value = node.nodeValue || ''
+            const at = value.indexOf(want)
+            if (at === -1) continue
+            hits += 1
+            if (first === null && node.parentElement) first = node.parentElement
+          }
+          if (first === null) return JSON.stringify({ matches: 0 })
+          first.scrollIntoView({ block: 'center', inline: 'center' })
+          const rect = first.getBoundingClientRect()
+          const snippet = (first.innerText || first.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
+          return JSON.stringify({ matches: hits, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, snippet })
+        })()`)
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : {}
+        return {
+          ok: true,
+          matches: Number(parsed?.matches) || 0,
+          activeMatchOrdinal: Number(parsed?.matches) > 0 ? 1 : 0,
+          x: typeof parsed?.x === 'number' ? parsed.x : undefined,
+          y: typeof parsed?.y === 'number' ? parsed.y : undefined,
+          text: typeof parsed?.snippet === 'string' ? parsed.snippet : undefined,
+        }
       }
       if (action === 'zoom') {
         const factor = Math.min(Math.max(Number(args?.factor) || 1, 0.25), 5)
@@ -524,6 +564,19 @@ export async function fillTotpOnSidebar(exec: any, values: { code: string; submi
   }
 }
 
+/** Same page after redirects, hash routes and trailing slashes count as same. */
+export function sameTarget(current: string, wanted: string): boolean {
+  if (current === '' || wanted === '') return false
+  const normalise = (value: string): string => {
+    try {
+      const url = new URL(value)
+      return `${url.origin}${url.pathname.replace(/\/+$/, '')}${url.search}`
+    } catch {
+      return value
+    }
+  }
+  return normalise(current) === normalise(wanted)
+}
 /** One element lookup, as the expression that returns it (or null). */
 function targetExpression(target: any): string {
   const by = String(target?.by ?? 'css')

@@ -3,6 +3,43 @@
 All notable changes to this plugin are recorded here. The version in
 `package.json` is what the DSH plugin manager and the plugin market show.
 
+## 0.3.1 — 2026-11-28
+
+Fixes from the 2026-11-28 usage review (`docs/REVIEW-2026-11-28.md`).
+
+### Browser
+
+- **Bridge diagnostics instead of a third party's error.** `access_browser_status` reports the carrier, the
+  current page, the tab count and one of five bridge states — missing, unreadable, stale (a file left by a shell
+  that exited), dead (a live pid with no listener), bad-token (the shell rotated it) — each with the next step.
+  `access_page_state` and the autofill paths ask the carrier, not "is a plugin installed", so a dead bridge no
+  longer sends every fill into "the selected DSH sidebar is not connected".
+- **Install tells the truth.** `access_install_browser_bridge` watches the bridge after the maintenance route
+  accepts the request and reports failure when it never comes up; an accepted request that nothing acted on is
+  no longer reported as success.
+- **Tabs are reused.** `open` resolves the conversation's page once and navigates it; passing the target to the
+  panel used to place a second tab on every call (one task left 20, 8 of them blank). Blank pages left behind by
+  a replaced carrier are collected, and `snapshot`/`read`/`status` report the carrier and tab count.
+- **`access_browser_do` runs without the bridge.** The same steps execute sequentially on the built-in webview
+  (new `browser.eval` renderer op), with per-step results and a failure that names its step, instead of
+  "batching needs the bridge".
+- **Carrier and health are visible**: the first line of `snapshot`/`read` says which carrier answered.
+
+### Reading pages
+
+- `access_browser_snapshot` and `access_browser_read` take `selector` to read one region instead of a whole
+  dashboard (a Cloudflare page's sidebar used to fill the character budget before the content).
+- `access_browser_view(find)` returns the first match's viewport coordinates and a snippet, so a find can be
+  followed by a click instead of a full snapshot.
+
+### Credentials
+
+- **Agent secrets**: a vault entry can be a named token the agent may use but never read.
+  `access_credential_card(kind=secret)` saves one; `access_secret_call` substitutes `{{secret}}` into the URL,
+  headers or body of one request, drops it, and scrubs it from the response. `access_secret_list` lists names.
+  Secrets never take part in autofill.
+- A locked vault now says how to unlock it instead of only that it is locked.
+- `access_browser_file` names the valid actions when given an unknown one.
 ## 0.3.0 — 2026-11-18
 
 The browser half was rebuilt around the desktop bridge instead of a third-party

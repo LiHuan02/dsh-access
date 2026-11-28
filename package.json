@@ -1,6 +1,6 @@
 {
   "name": "dsh-access",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Access: encrypted credentials, connectors, and sidebar browser automation for DeepSeek Harness.",
   "type": "module",
   "main": "lib/index.js",
@@ -35,7 +35,7 @@
     "build": "node scripts/build.mjs",
     "prepare": "node scripts/build.mjs",
     "prepack": "node scripts/build.mjs",
-    "test": "node tests/compat.check.mjs && node tests/connectors.check.mjs && node tests/approval.check.mjs && node tests/browser-setup.check.mjs && node tests/bridge.check.mjs && node tests/unit.check.mjs && node tests/plugin-load.check.mjs"
+    "test": "node tests/compat.check.mjs && node tests/connectors.check.mjs && node tests/approval.check.mjs && node tests/browser-setup.check.mjs && node tests/bridge.check.mjs && node tests/unit.check.mjs && node tests/plugin-load.check.mjs && node tests/review.check.mjs"
   },
   "keywords": [
     "dsh-plugin",

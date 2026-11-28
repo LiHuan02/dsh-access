@@ -237,7 +237,7 @@ function UnlockForm(): any {
 }
 
 function CredentialForm(props: {
-  initial?: { site?: string; label?: string; username?: string }
+  initial?: { site?: string; label?: string; username?: string; kind?: 'site' | 'secret' }
   entry?: Entry
   onDone?: (entry: Entry) => void
   onCancel?: () => void
@@ -264,7 +264,7 @@ function CredentialForm(props: {
         notes,
         totp,
       })
-      : await addEntry({ site, label, username, password, notes, totp })
+      : await addEntry({ site, label, username, password, notes, totp, kind: props.entry?.kind ?? props.initial?.kind })
     setBusy(false)
     if (entry) {
       setPassword('')
