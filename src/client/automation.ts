@@ -479,13 +479,20 @@ export async function browserTabs(ctx: any, args: any): Promise<any> {
       ok: true,
       tabs: scoped.map((tab: any) => {
         const webview = tabWebview(tab.tabId)
-        const title = webview && typeof webview.getTitle === 'function' ? String(webview.getTitle() ?? '') : ''
+        // A tab that is not the one on screen has no webview to read, so fall
+        // back to what the sidebar recorded when it was opened. Without this a
+        // live page looks "(untitled)" and gets counted as idle.
+        const stateUrl = String(tab.address ?? tab.url ?? tab?.params?.url ?? '')
+        const stateTitle = String(tab.title ?? '')
         const url = webview && typeof webview.getURL === 'function'
-          ? String(webview.getURL() ?? '')
-          : String(tab.address ?? tab.url ?? '')
+          ? String(webview.getURL() ?? '') || stateUrl
+          : stateUrl
+        const title = webview && typeof webview.getTitle === 'function'
+          ? String(webview.getTitle() ?? '') || stateTitle
+          : stateTitle
         return {
           tabId: tab.tabId,
-          title: title || tab.title || url,
+          title: title || url,
           url,
         }
       }),

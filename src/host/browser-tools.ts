@@ -5,7 +5,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { registerTool } from './compat.js'
 import { runCdpOp } from './browser-cdp.js'
 import { runFlow } from './browser-flow.js'
-import { isBlankTab, tabsToClose } from './tab-policy.js'
+import { tabsToClose } from './tab-policy.js'
 import { resolveCarrier } from './sidebar-cdp.js'
 
 type Request = (op: string, args: any, waitMs?: number) => Promise<any>
@@ -133,8 +133,6 @@ export function registerBrowserTools(
         ours: mine.has(id),
         firstSeen: seen.get(id),
       }
-      // A blank tab nobody claims is adopted, so it can age out like the rest.
-      if (!row.ours && isBlankTab(row)) mine.add(id)
       return { ...row, ours: mine.has(id) }
     }).filter(Boolean) as { id: string; url: string; title: string; ours: boolean; firstSeen?: number }[]
 

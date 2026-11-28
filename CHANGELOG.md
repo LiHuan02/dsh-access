@@ -3,6 +3,27 @@
 All notable changes to this plugin are recorded here. The version in
 `package.json` is what the DSH plugin manager and the plugin market show.
 
+## 0.3.5 — 2026-11-28
+
+Follow-ups from watching 0.3.4 on the webview carrier.
+
+### Tab reporting
+
+- **A tab that is not on screen keeps its address.** The listing read the URL and title off the
+  rendered webview only, so the live page showed as `(untitled)` and `access_browser_status`
+  counted it as idle. It now falls back to the address the sidebar recorded when the tab was
+  opened, which is what the "is this blank?" questions should be asked of.
+
+### Tab collection
+
+- **Only tabs this plugin opened are eligible.** Blank adoption of unknown tabs is gone: a tab
+  whose address cannot be read could be a page that simply is not rendered, and closing it would
+  throw away the user's page. The over-budget rule still trims the agent's own tabs, and reuse
+  keeps the count low, so nothing accumulates.
+
+Measured on 0.3.4 before this change: two tabs before a six-navigation batch, two after it, and
+two after another open — the pile-up is gone; only the reporting and the collection rule needed
+tightening.
 ## 0.3.4 — 2026-11-28
 
 Two bugs found by running 0.3.3 on a machine whose bridge had been removed.
