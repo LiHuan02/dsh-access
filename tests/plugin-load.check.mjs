@@ -151,6 +151,8 @@ check(prompt !== undefined, 'the browser/credential prompt section is registered
 const promptText = typeof prompt?.text === 'function' ? prompt.text({}) : ''
 check(typeof promptText === 'string' && promptText.includes('access_browser_do'), 'the prompt tells the model to batch a flow')
 check(typeof promptText === 'string' && !/dsh_browser_\*/.test(promptText.replace(/third-party dsh_browser_\*/, '')), 'the prompt no longer sends the model to the third-party toolset')
+check(prompt?.interpolate === false, 'the prompt opts out of system-prompt interpolation')
+check(typeof promptText === 'string' && promptText.includes('{{secret}}'), 'the prompt keeps the literal {{secret}} placeholder')
 
 await rm(work, { recursive: true, force: true })
 

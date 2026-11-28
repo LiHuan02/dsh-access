@@ -3,6 +3,18 @@
 All notable changes to this plugin are recorded here. The version in
 `package.json` is what the DSH plugin manager and the plugin market show.
 
+## 0.3.2 — 2026-11-28
+
+### Browser
+
+- **The renderer carrier reuses its page too.** `openInBuiltinBrowser` and `ensureBrowserForSite` called
+  `sidebarRight.openTabIn(sessionId, 'browser', {url})` on every request, which places a tab per call — the
+  second half of the "twenty tabs after one task" report. Both now drive the page that is already on screen and
+  navigate it only when the target differs; a new tab is placed only when there is no page at all.
+- **Idle renderer tabs are collected.** After a successful open, blank/untitled browser tabs in this conversation
+  are closed (at most a handful per call, never the page showing a site).
+- `samePage` (renderer) is exported and covered by the review suite alongside the CDP `sameTarget`, so both
+  carriers agree on when an address counts as the same page.
 ## 0.3.1 — 2026-11-28
 
 Fixes from the 2026-11-28 usage review (`docs/REVIEW-2026-11-28.md`).

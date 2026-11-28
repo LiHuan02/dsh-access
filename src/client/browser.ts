@@ -136,19 +136,62 @@ export function waitForLoad(webview: any, timeoutMs: number): Promise<void> {
   })
 }
 
+/** Same page after a redirect, hash route or trailing slash counts as the same. */
+export function samePage(current: string, wanted: string): boolean {
+  if (current === '' || wanted === '') return false
+  const normalise = (value: string): string => {
+    try {
+      const url = new URL(value)
+      return `${url.origin}${url.pathname.replace(/\/+$/, '')}${url.search}`
+    } catch {
+      return value
+    }
+  }
+  return normalise(current) === normalise(wanted)
+}
+
+/** Point an existing page at `url`, unless it is already there. */
+async function driveWebview(webview: any, url: string): Promise<any> {
+  await waitForDomReady(webview, 12000)
+  const current = typeof webview.getURL === 'function' ? String(webview.getURL() ?? '') : ''
+  if (!samePage(current, url)) {
+    try {
+      await webview.loadURL(url)
+    } catch (error: any) {
+      const code = error?.code ?? error?.errno
+      if (code !== 'ERR_ABORTED' && code !== -3) throw error
+    }
+    await waitForLoad(webview, 15000)
+  }
+  const finalUrl = typeof webview.getURL === 'function' ? webview.getURL() : url
+  const title = typeof webview.getTitle === 'function' ? webview.getTitle() : ''
+  return { ok: true, url: finalUrl || url, title: title || '' }
+}
+
 export async function openInBuiltinBrowser(ctx: any, args: any): Promise<any> {
   const url = String(args?.url ?? '').trim()
   if (!/^https?:\/\//i.test(url)) throw new Error('Only absolute http(s) URLs are supported.')
 
   const sessionId = String(args?.sessionId ?? '')
   const sidebar = ctx.get('sidebarRight')
+
+  // Reuse first. Passing the URL to `openTabIn` on every call is what placed a
+  // new tab each time — one task ended with twenty, eight of them blank. A page
+  // this conversation already shows is navigated, not duplicated.
+  const existing = findBrowserWebview()
+  if (existing && existing.tagName === 'WEBVIEW' && args?.newTab !== true) {
+    return await driveWebview(existing, url)
+  }
+
   if (sessionId && sidebar && typeof sidebar.openTabIn === 'function') {
     sidebar.openTabIn(sessionId, 'browser', { params: { url } })
+    const appeared = await waitForBrowserWebview(12000).catch(() => undefined)
+    if (appeared && appeared.tagName === 'WEBVIEW') return await driveWebview(appeared, url)
     await new Promise((resolve) => setTimeout(resolve, 1200))
     return { ok: true, url, title: '' }
   }
 
-  let webview = findBrowserWebview()
+  let webview = existing
   if (webview && args?.newTab === true && sidebar && typeof sidebar.openTab === 'function') {
     sidebar.openTab('browser', { params: { url } })
     webview = await waitForBrowserWebview(12000)
@@ -165,29 +208,38 @@ export async function openInBuiltinBrowser(ctx: any, args: any): Promise<any> {
     throw new Error('The sidebar browser is not a desktop webview; browser automation is unavailable here.')
   }
 
-  await waitForDomReady(webview, 12000)
-  try {
-    await webview.loadURL(url)
-  } catch (error: any) {
-    const code = error?.code ?? error?.errno
-    if (code !== 'ERR_ABORTED' && code !== -3) throw error
-  }
-  await waitForLoad(webview, 15000)
-
-  const finalUrl = typeof webview.getURL === 'function' ? webview.getURL() : url
-  const title = typeof webview.getTitle === 'function' ? webview.getTitle() : ''
-  return { ok: true, url: finalUrl || url, title: title || '' }
+  return await driveWebview(webview, url)
 }
 
 export async function ensureBrowserForSite(ctx: any, site: string, sessionId = ''): Promise<any> {
   const host = hostOf(site)
   if (host === '') throw new Error('A site host is required to fill credentials.')
   const sidebar = ctx.get('sidebarRight')
+
+  // Same rule as open: a page already on screen is driven, not duplicated. This
+  // path used to call `openTabIn` on every sign-in, which is why one login left
+  // three copies of the same login page.
+  const shown = findBrowserWebview()
+  if (shown && shown.tagName === 'WEBVIEW') {
+    await waitForDomReady(shown, 12000)
+    const current = typeof shown.getURL === 'function' ? String(shown.getURL() ?? '') : ''
+    if (hostOf(current) !== host) {
+      try {
+        await shown.loadURL(`https://${host}`)
+      } catch (error: any) {
+        const code = error?.code ?? error?.errno
+        if (code !== 'ERR_ABORTED' && code !== -3) throw error
+      }
+      await waitForLoad(shown, 15000)
+    }
+    return shown
+  }
+
   if (sessionId && sidebar && typeof sidebar.openTabIn === 'function') {
     sidebar.openTabIn(sessionId, 'browser', { params: { url: `https://${host}` } })
     return { ok: true, site: host, sessionId }
   }
-  let webview = findBrowserWebview()
+  let webview = shown
   if (!webview) {
     if (!sidebar || typeof sidebar.openTab !== 'function') {
       throw new Error('The right sidebar service is unavailable in this page.')

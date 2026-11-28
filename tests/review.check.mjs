@@ -24,6 +24,7 @@ await build({
     contents: [
       "export { probeBridge } from './src/host/sidebar-cdp.ts'",
       "export { sameTarget } from './src/host/browser-cdp.ts'",
+      "export { samePage } from './src/client/browser.ts'",
       "export { runFlow } from './src/host/browser-flow.ts'",
     ].join('\n'),
     resolveDir: process.cwd(),
@@ -38,7 +39,7 @@ await build({
   logLevel: 'silent',
 })
 
-const { probeBridge, sameTarget, runFlow } = await import(`../${project}/review.mjs`)
+const { probeBridge, sameTarget, samePage, runFlow } = await import(`../${project}/review.mjs`)
 
 let failed = 0
 function check(ok, label, detail = '') {
@@ -119,6 +120,9 @@ for (const [current, wanted, expected, label] of cases) {
   check(sameTarget(current, wanted) === expected, label)
 }
 check(sameTarget('', 'https://example.com') === false, 'an empty current URL never matches')
+check(samePage('https://example.com/a/', 'https://example.com/a') === true, 'the renderer reuses a page across a trailing slash')
+check(samePage('https://example.com/a', 'https://example.com/b') === false, 'the renderer navigates to a different path')
+check(samePage('', 'https://example.com') === false, 'the renderer treats an unknown current URL as a new page')
 
 // ---- renderer flow runner -------------------------------------------------
 

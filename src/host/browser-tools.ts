@@ -81,6 +81,30 @@ export function registerBrowserTools(
     }
   }
 
+  /**
+   * Close blank pages the renderer carrier left behind.
+   *
+   * The sidebar keeps a tab per `openTabIn` call, including ones that were
+   * replaced before they loaded. Only empty/untitled tabs are touched, and only
+   * a handful per call, so a page that is still loading is never the victim.
+   */
+  const collectIdleTabs = async (exec: any): Promise<number> => {
+    try {
+      const { carrier } = await resolveCarrier()
+      if (carrier === 'cdp') return 0
+      const listed = await dispatch('browser.tabs', { action: 'list' }, exec, 8000)
+      const tabs = Array.isArray(listed?.tabs) ? listed.tabs : []
+      const idle = tabs.filter((tab: any) => !tab?.url || tab.url === 'about:blank' || /^untitled/i.test(String(tab?.title ?? '')))
+      let closed = 0
+      for (const tab of idle.slice(0, 8)) {
+        const answer = await dispatch('browser.tabs', { action: 'close', tabId: tab.tabId }, exec, 8000)
+        if (answer?.ok === true) closed += 1
+      }
+      return closed
+    } catch {
+      return 0
+    }
+  }
   const register = (definition: any, label: string): void => {    // One toolset, whatever carrier answers underneath: the desktop bridge
     // drives the official sidebar panel, and the renderer webview takes over
     // when no bridge is installed. Registering unconditionally is deliberate —
@@ -126,7 +150,9 @@ export function registerBrowserTools(
       const url = typeof args?.url === 'string' ? args.url.trim() : ''
       if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'Only absolute http(s) URLs are supported.' }
       try {
-        return await dispatch('browser.open', { url, newTab: args?.newTab === true, sessionId: String(exec.agent?.id ?? '') }, exec)
+        const opened = await dispatch('browser.open', { url, newTab: args?.newTab === true, sessionId: String(exec.agent?.id ?? '') }, exec)
+        if (opened?.ok === true) void collectIdleTabs(exec)
+        return opened
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
