@@ -856,19 +856,22 @@ export function apply(ctx: any, config: any = {}): void {
         } catch {
           // no page yet is a normal answer
         }
-        return {
+        // A tool's output schema is closed, and `undefined` is not JSON: the
+        // fields only exist when the probe actually read them.
+        const answer: Record<string, unknown> = {
           ok: true,
           carrier,
           bridgeState: probe.state,
           bridgeDetail: probe.detail,
           bridgeNext: probe.next,
-          port: probe.port,
-          pid: probe.pid,
           tabs,
           idle,
           url,
           title,
         }
+        if (typeof probe.port === 'number') answer.port = probe.port
+        if (typeof probe.pid === 'number') answer.pid = probe.pid
+        return answer
       } catch (error) {
         return { ok: false, carrier: 'unknown', bridgeState: 'unknown', error: error instanceof Error ? error.message : String(error) }
       }

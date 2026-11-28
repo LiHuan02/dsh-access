@@ -168,6 +168,26 @@ async function driveWebview(webview: any, url: string): Promise<any> {
   return { ok: true, url: finalUrl || url, title: title || '' }
 }
 
+/** The ids of this conversation's browser tabs, from sidebar state (not the DOM). */
+function sessionTabIds(ctx: any, sessionId: string): Array<{ tabId: string; address: string }> {
+  const sidebar = ctx?.get?.('sidebarRight')
+  const store = sidebar?.openTabs
+  const snapshot = typeof store?.getSnapshot === 'function' ? store.getSnapshot() : []
+  return (Array.isArray(snapshot) ? snapshot : [])
+    .filter((tab: any) => tab?.kind === 'browser' && (sessionId === '' || tab.sessionId === sessionId))
+    .map((tab: any) => ({ tabId: String(tab.tabId), address: String(tab.address ?? tab.url ?? '') }))
+}
+
+/** Wait until a specific tab's webview is rendered, then return it. */
+async function waitForTabWebview(tabId: string, timeoutMs: number): Promise<any> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const webview = tabWebviewById(tabId)
+    if (webview !== null) return webview
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  }
+  return null
+}
 /** The webview inside one sidebar tab, if that tab is rendered. */
 function tabWebviewById(tabId: string): any {
   try {
@@ -217,7 +237,25 @@ export async function openInBuiltinBrowser(ctx: any, args: any): Promise<any> {
   // Reuse first. Passing the URL to `openTabIn` on every call is what placed a
   // new tab each time — one task ended with twenty, eight of them blank. Only an
   // explicit `newTab` creates another page.
+  //
+  // Reuse is decided from the sidebar's STATE, not from the DOM: a tab that is
+  // not the one on screen has no webview to find, and treating "no webview" as
+  // "no tab" is what still created a page per call when the panel was collapsed.
   if (!wantNewTab) {
+    const known = sessionTabIds(ctx, sessionId)
+    const preferred = known.find((tab) => tab.address !== '') ?? known[0]
+    if (preferred !== undefined) {
+      try {
+        sidebar?.focus?.(preferred.tabId)
+      } catch {
+        // focusing is best effort; the wait below decides what happened
+      }
+      const webview = tabWebviewById(preferred.tabId) ?? await waitForTabWebview(preferred.tabId, 8000)
+      if (webview !== null) {
+        const result = await driveWebview(webview, url)
+        return { ...result, tabId: preferred.tabId, created: false }
+      }
+    }
     const owned = sessionTabs(ctx, sessionId)
     if (owned.length > 0) {
       const result = await driveWebview(owned[0].webview, url)
@@ -252,9 +290,34 @@ export async function ensureBrowserForSite(ctx: any, site: string, sessionId = '
   if (host === '') throw new Error('A site host is required to fill credentials.')
   const sidebar = ctx.get('sidebarRight')
 
-  // Same rule as open: this conversation's page is driven, not duplicated. This
-  // path used to call `openTabIn` on every sign-in, which is why one login left
-  // three copies of the same login page.
+  // Same rule as open: this conversation's page is driven, not duplicated, and
+  // the tab is chosen from sidebar state so a collapsed panel does not look like
+  // "no page". This path used to call `openTabIn` on every sign-in, which is why
+  // one login left three copies of the same login page.
+  const known = sessionTabIds(ctx, sessionId)
+  const preferred = known.find((tab) => tab.address !== '') ?? known[0]
+  if (preferred !== undefined) {
+    try {
+      sidebar?.focus?.(preferred.tabId)
+    } catch {
+      // focusing is best effort
+    }
+    const webview = tabWebviewById(preferred.tabId) ?? await waitForTabWebview(preferred.tabId, 8000)
+    if (webview !== null && webview.tagName === 'WEBVIEW') {
+      await waitForDomReady(webview, 12000)
+      const current = typeof webview.getURL === 'function' ? String(webview.getURL() ?? '') : ''
+      if (hostOf(current) !== host) {
+        try {
+          await webview.loadURL(`https://${host}`)
+        } catch (error: any) {
+          const code = error?.code ?? error?.errno
+          if (code !== 'ERR_ABORTED' && code !== -3) throw error
+        }
+        await waitForLoad(webview, 15000)
+      }
+      return webview
+    }
+  }
   const owned = sessionTabs(ctx, sessionId)
   const shown = owned.length > 0 ? owned[0].webview : undefined
   if (shown && shown.tagName === 'WEBVIEW') {

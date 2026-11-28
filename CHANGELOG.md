@@ -3,6 +3,23 @@
 All notable changes to this plugin are recorded here. The version in
 `package.json` is what the DSH plugin manager and the plugin market show.
 
+## 0.3.4 — 2026-11-28
+
+Two bugs found by running 0.3.3 on a machine whose bridge had been removed.
+
+### Browser
+
+- **`access_browser_status` works with no bridge.** It returned `undefined` for
+  port/pid, and a closed output schema rejects that ("value is not lossless
+  JSON"). The fields are now only present when the probe actually read them, and
+  the review suite runs the shipped bundle's status tool to keep it that way.
+- **Reuse is decided from sidebar state, not the DOM.** A conversation's tab that
+  was not the one on screen had no webview to find, so "no webview" was read as
+  "no tab" and a new one was placed — which is how a single open still added a tab
+  when the panel was collapsed. `open` and `ensureBrowserForSite` now pick the
+  conversation's tab from `sidebarRight.openTabs`, focus it, wait for its webview,
+  and navigate that; a new tab is placed only when the conversation genuinely has
+  none.
 ## 0.3.3 — 2026-11-28
 
 Tabs, properly this time. The review counted twenty after one task; 0.3.1 fixed

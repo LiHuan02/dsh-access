@@ -19,6 +19,40 @@ import { build } from 'esbuild'
 const work = await mkdtemp(join(tmpdir(), 'dsh-access-review-'))
 const project = '.tmp-review'
 
+
+// ---- the shipped tool surface, with no bridge at all ----------------------
+
+// A closed output schema rejects `undefined`: this exact shape cost a restart
+// when the bridge file had been deleted and port/pid were absent.
+{
+  const plugin = await import('../lib/index.js')
+  const tools = new Map()
+  const ctx = {
+    effect(body) { return body?.() ?? (() => {}) },
+    on() { return () => {} },
+    inject() { return () => {} },
+    get(name) {
+      if (name === 'tools') return { register: (definition) => { tools.set(definition.name, definition); return () => {} }, get: (id) => tools.get(id) }
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      return undefined
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  }
+  plugin.apply(ctx, {})
+  const status = tools.get('access_browser_status')
+  check(status !== undefined, 'the shipped bundle registers access_browser_status')
+  const value = await status.execute({}, { agent: { id: 'session-review' }, signal: { throwIfAborted() {} } })
+  const leaked = Object.entries(value).filter(([, field]) => field === undefined).map(([key]) => key)
+  check(leaked.length === 0, 'status returns no undefined field', leaked.join(', '))
+  let roundTripped = true
+  try {
+    JSON.parse(JSON.stringify(value))
+  } catch {
+    roundTripped = false
+  }
+  check(roundTripped, 'status output is lossless JSON')
+  check(typeof value.carrier === 'string' && typeof value.bridgeState === 'string', 'status names the carrier and the bridge state')
+}
 await rm(project, { recursive: true, force: true })
 await build({
   stdin: {
@@ -221,6 +255,40 @@ function fakeRenderer() {
   check(Array.isArray(result.steps) && result.steps.length === 1, 'the results of the steps that ran are kept', JSON.stringify(result.steps))
 }
 
+
+// ---- the shipped tool surface, with no bridge at all ----------------------
+
+// A closed output schema rejects `undefined`: this exact shape cost a restart
+// when the bridge file had been deleted and port/pid were absent.
+{
+  const plugin = await import('../lib/index.js')
+  const tools = new Map()
+  const ctx = {
+    effect(body) { return body?.() ?? (() => {}) },
+    on() { return () => {} },
+    inject() { return () => {} },
+    get(name) {
+      if (name === 'tools') return { register: (definition) => { tools.set(definition.name, definition); return () => {} }, get: (id) => tools.get(id) }
+      if (name === 'systemPrompt') return { section: () => () => {} }
+      return undefined
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  }
+  plugin.apply(ctx, {})
+  const status = tools.get('access_browser_status')
+  check(status !== undefined, 'the shipped bundle registers access_browser_status')
+  const value = await status.execute({}, { agent: { id: 'session-review' }, signal: { throwIfAborted() {} } })
+  const leaked = Object.entries(value).filter(([, field]) => field === undefined).map(([key]) => key)
+  check(leaked.length === 0, 'status returns no undefined field', leaked.join(', '))
+  let roundTripped = true
+  try {
+    JSON.parse(JSON.stringify(value))
+  } catch {
+    roundTripped = false
+  }
+  check(roundTripped, 'status output is lossless JSON')
+  check(typeof value.carrier === 'string' && typeof value.bridgeState === 'string', 'status names the carrier and the bridge state')
+}
 await rm(project, { recursive: true, force: true })
 await rm(work, { recursive: true, force: true })
 

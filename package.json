@@ -1,6 +1,6 @@
 {
   "name": "dsh-access",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Access: encrypted credentials, connectors, and sidebar browser automation for DeepSeek Harness.",
   "type": "module",
   "main": "lib/index.js",
